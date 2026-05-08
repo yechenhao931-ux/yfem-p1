@@ -25,8 +25,12 @@ CXX = g++
 MPICXX = mpicxx
 
 BASE_FLAGS  = -std=c++17
-OPTIM_FLAGS = -O3 $(BASE_FLAGS)
-DEBUG_FLAGS = -g $(XCOMPILER)-Wall $(BASE_FLAGS)
+# -fopenmp enables the lightweight OpenMP parallelization of CPU kernels in
+# linalg/sparsesmoothers.cpp (multi-color Gauss-Seidel) and the host-CPU
+# fallback in general/forall.hpp / general/reducers.hpp. It does not require
+# MFEM_USE_OPENMP=YES and does not change the public API.
+OPTIM_FLAGS = -O3 -fopenmp $(BASE_FLAGS)
+DEBUG_FLAGS = -g -fopenmp $(XCOMPILER)-Wall $(BASE_FLAGS)
 
 # Prefixes for passing flags to the compiler and linker when using CXX or MPICXX
 CXX_XCOMPILER =

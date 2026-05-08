@@ -19,6 +19,10 @@
 #include <limits>
 #include <type_traits>
 
+#if defined(_OPENMP) && !defined(MFEM_USE_OPENMP)
+#include <omp.h>
+#endif
+
 namespace mfem
 {
 
@@ -581,6 +585,39 @@ void reduce(int N, T &res, B &&body, const R &reducer, bool use_dev,
       for (int i = 0; i < nblocks; ++i)
       {
          reducer.Join(res, work[i]);
+      }
+      return;
+   }
+#endif
+
+#if defined(_OPENMP) && !defined(MFEM_USE_OPENMP)
+   // Lightweight OpenMP reduction for the CPU fallback. Each thread keeps a
+   // private accumulator initialized via the reducer, then we merge them
+   // serially using reducer.Join. Only enabled for sufficiently large N to
+   // avoid thread launch overhead on small problems.
+   if (N >= 4096)
+   {
+      const int max_threads = omp_get_max_threads();
+      Array<T> partial(max_threads);
+      for (int t = 0; t < max_threads; ++t) { R::SetInitialValue(partial[t]); }
+      int actual_threads = max_threads;
+      #pragma omp parallel
+      {
+         const int tid = omp_get_thread_num();
+         T local;
+         R::SetInitialValue(local);
+         #pragma omp master
+         actual_threads = omp_get_num_threads();
+         #pragma omp for schedule(static) nowait
+         for (int i = 0; i < N; ++i)
+         {
+            body(i, local);
+         }
+         partial[tid] = local;
+      }
+      for (int t = 0; t < actual_threads; ++t)
+      {
+         reducer.Join(res, partial[t]);
       }
       return;
    }

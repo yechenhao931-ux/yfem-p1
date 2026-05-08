@@ -23,6 +23,10 @@
 #include <_hypre_utilities.h>
 #endif
 
+#if defined(_OPENMP) && !defined(MFEM_USE_OPENMP)
+#include <omp.h>
+#endif
+
 namespace mfem
 {
 
@@ -824,7 +828,28 @@ backend_cpu:
    // Handle Backend::CPU. This is also a fallback for any allowed backends not
    // handled above, e.g. OCCA_CPU with configuration 'occa-cpu,cpu', or
    // OCCA_OMP with configuration 'occa-omp,cpu'.
+#if defined(_OPENMP) && !defined(MFEM_USE_OPENMP)
+   // Lightweight OpenMP parallelization of the CPU fallback path. Only kicks
+   // in for sufficiently large work sizes to keep thread launch overhead low
+   // for small loops. Gated by !MFEM_USE_OPENMP so the dedicated OpenMP
+   // backend (when configured) keeps full control of its own scheduling.
+   //
+   // The threshold is set to 16384: empirically below this size the
+   // fork/join cost dominates over the parallel speedup on the small kernels
+   // that arise in finite-element assembly (per-element loops on tens to
+   // thousands of DOFs).
+   if (DIM == 1 && N >= 16384 && omp_in_parallel() == 0)
+   {
+      #pragma omp parallel for schedule(static)
+      for (int k = 0; k < N; k++) { h_body(k); }
+   }
+   else
+   {
+      for (int k = 0; k < N; k++) { h_body(k); }
+   }
+#else
    for (int k = 0; k < N; k++) { h_body(k); }
+#endif
 }
 
 template <const int DIM, typename lambda>

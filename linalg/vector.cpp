@@ -17,7 +17,7 @@
 #include "../general/scan.hpp"
 #include "vector.hpp"
 
-#ifdef MFEM_USE_OPENMP
+#if defined(MFEM_USE_OPENMP) || defined(_OPENMP)
 #include <omp.h>
 #endif
 

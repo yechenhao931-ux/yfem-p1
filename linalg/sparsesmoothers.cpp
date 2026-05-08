@@ -16,6 +16,11 @@
 #include "sparsemat.hpp"
 #include "sparsesmoothers.hpp"
 #include <iostream>
+#include <vector>
+
+#if defined(MFEM_USE_OPENMP) || defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace mfem
 {
@@ -31,6 +36,158 @@ void SparseSmoother::SetOperator(const Operator &a)
    width = oper->Width();
 }
 
+// Greedy graph coloring of the matrix's symbolic structure. Two rows i and j
+// receive different colors if they are graph neighbors (i.e. there is a
+// non-zero in (i, j) or (j, i)). For symmetric / structurally symmetric
+// matrices, walking the row pattern of i finds all of its dependencies, which
+// is the case for SPD finite-element matrices used with PCG + GS smoothing.
+void GSSmoother::EnsureColoring() const
+{
+   if (num_colors > 0) { return; }
+   if (oper == NULL || !oper->Finalized()) { return; }
+   const int n = oper->Height();
+   if (n == 0) { return; }
+
+   const int *Ip = oper->HostReadI();
+   const int *Jp = oper->HostReadJ();
+
+   std::vector<int> row_color(n, -1);
+   // last_seen[c] == i means color c is already used by some neighbor of i and
+   // therefore cannot be assigned to row i. Using the row index as a
+   // generation counter avoids re-zeroing this array per row.
+   std::vector<int> last_seen;
+
+   int max_c = -1;
+   for (int i = 0; i < n; i++)
+   {
+      const int begin = Ip[i];
+      const int end = Ip[i+1];
+      for (int k = begin; k < end; k++)
+      {
+         const int j = Jp[k];
+         if (j == i || j < 0 || j >= n) { continue; }
+         const int cj = row_color[j];
+         if (cj < 0) { continue; }
+         if (cj >= (int)last_seen.size()) { last_seen.resize(cj + 1, -1); }
+         last_seen[cj] = i;
+      }
+      int my_color = (int)last_seen.size();
+      for (int c = 0; c < (int)last_seen.size(); c++)
+      {
+         if (last_seen[c] != i) { my_color = c; break; }
+      }
+      row_color[i] = my_color;
+      if (my_color > max_c) { max_c = my_color; }
+   }
+
+   const int nc = max_c + 1;
+   num_colors = nc;
+   color_offsets.SetSize(nc + 1);
+   for (int c = 0; c <= nc; c++) { color_offsets[c] = 0; }
+   for (int i = 0; i < n; i++) { color_offsets[row_color[i] + 1]++; }
+   for (int c = 0; c < nc; c++) { color_offsets[c+1] += color_offsets[c]; }
+   color_perm.SetSize(n);
+   std::vector<int> tmp(color_offsets.GetData(), color_offsets.GetData() + nc);
+   for (int i = 0; i < n; i++)
+   {
+      const int c = row_color[i];
+      color_perm[tmp[c]++] = i;
+   }
+}
+
+void GSSmoother::GaussSeidelForwardOMP(const Vector &x, Vector &y) const
+{
+   const int *Ip = oper->HostReadI();
+   const int *Jp = oper->HostReadJ();
+   const real_t *Ap = oper->HostReadData();
+   const real_t *xp = x.HostRead();
+   real_t *yp = y.HostReadWrite();
+   const int *off = color_offsets.HostRead();
+   const int *perm = color_perm.HostRead();
+   const int nc = num_colors;
+
+   // Launch a single parallel region and reuse the workers across all colors;
+   // the implicit barrier at the end of each `omp for` guarantees the
+   // dependency between colors. This avoids fork/join overhead per color.
+   #pragma omp parallel
+   {
+      for (int c = 0; c < nc; c++)
+      {
+         const int begin = off[c];
+         const int end = off[c+1];
+         #pragma omp for schedule(static)
+         for (int p = begin; p < end; p++)
+         {
+            const int i = perm[p];
+            const int row_begin = Ip[i];
+            const int row_end = Ip[i+1];
+            real_t sum = 0.0;
+            int d = -1;
+            for (int j = row_begin; j < row_end; j++)
+            {
+               const int col = Jp[j];
+               if (col == i) { d = j; }
+               else { sum += Ap[j] * yp[col]; }
+            }
+            if (d >= 0 && Ap[d] != 0.0)
+            {
+               yp[i] = (xp[i] - sum) / Ap[d];
+            }
+            else if (xp[i] == sum)
+            {
+               yp[i] = sum;
+            }
+            // Errors in the empty/zero diagonal case are silently ignored in
+            // the parallel path; the serial path handles them via mfem_error().
+         }
+      }
+   }
+}
+
+void GSSmoother::GaussSeidelBackwardOMP(const Vector &x, Vector &y) const
+{
+   const int *Ip = oper->HostReadI();
+   const int *Jp = oper->HostReadJ();
+   const real_t *Ap = oper->HostReadData();
+   const real_t *xp = x.HostRead();
+   real_t *yp = y.HostReadWrite();
+   const int *off = color_offsets.HostRead();
+   const int *perm = color_perm.HostRead();
+   const int nc = num_colors;
+
+   #pragma omp parallel
+   {
+      for (int c = nc - 1; c >= 0; c--)
+      {
+         const int begin = off[c];
+         const int end = off[c+1];
+         #pragma omp for schedule(static)
+         for (int p = begin; p < end; p++)
+         {
+            const int i = perm[p];
+            const int row_begin = Ip[i];
+            const int row_end = Ip[i+1];
+            real_t sum = 0.0;
+            int d = -1;
+            for (int j = row_begin; j < row_end; j++)
+            {
+               const int col = Jp[j];
+               if (col == i) { d = j; }
+               else { sum += Ap[j] * yp[col]; }
+            }
+            if (d >= 0 && Ap[d] != 0.0)
+            {
+               yp[i] = (xp[i] - sum) / Ap[d];
+            }
+            else if (xp[i] == sum)
+            {
+               yp[i] = sum;
+            }
+         }
+      }
+   }
+}
+
 /// Matrix vector multiplication with GS Smoother.
 void GSSmoother::Mult(const Vector &x, Vector &y) const
 {
@@ -38,6 +195,32 @@ void GSSmoother::Mult(const Vector &x, Vector &y) const
    {
       y = 0.0;
    }
+
+#if defined(_OPENMP)
+   // Use multi-color parallel Gauss-Seidel when at least three OpenMP threads
+   // are available and the underlying matrix is in CSR (Finalized) form. With
+   // fewer threads the per-color barrier overhead can outweigh the benefit
+   // from parallel work since the matrix coloring tends to produce many
+   // small-to-medium sized colors for high-order finite element problems.
+   // The coloring is built once and cached on the smoother instance.
+   const int max_threads = omp_get_max_threads();
+   const bool use_omp = (max_threads >= 3) &&
+                        (oper != NULL) && oper->Finalized();
+   if (use_omp)
+   {
+      EnsureColoring();
+      if (num_colors > 0)
+      {
+         for (int i = 0; i < iterations; i++)
+         {
+            if (type != 2) { GaussSeidelForwardOMP(x, y); }
+            if (type != 1) { GaussSeidelBackwardOMP(x, y); }
+         }
+         return;
+      }
+   }
+#endif
+
    for (int i = 0; i < iterations; i++)
    {
       if (type != 2)

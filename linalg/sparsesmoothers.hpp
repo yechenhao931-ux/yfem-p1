@@ -39,6 +39,22 @@ protected:
    int type; // 0, 1, 2 - symmetric, forward, backward
    int iterations;
 
+   // Cached multi-coloring of the matrix graph used to parallelize the
+   // Gauss-Seidel sweep with OpenMP. The coloring is computed lazily on the
+   // first call to Mult and remains valid for the lifetime of @a oper.
+   //
+   // color_offsets has size @a num_colors + 1 and gives the prefix sum of the
+   // number of rows per color. color_perm has size oper->Height() and lists
+   // the row indices grouped by color: rows of color c are
+   // color_perm[color_offsets[c]] .. color_perm[color_offsets[c+1]-1].
+   mutable int num_colors = 0;
+   mutable Array<int> color_offsets;
+   mutable Array<int> color_perm;
+
+   void EnsureColoring() const;
+   void GaussSeidelForwardOMP(const Vector &x, Vector &y) const;
+   void GaussSeidelBackwardOMP(const Vector &x, Vector &y) const;
+
 public:
    /// Create GSSmoother.
    GSSmoother(int t = 0, int it = 1) { type = t; iterations = it; }
@@ -49,6 +65,15 @@ public:
 
    /// Matrix vector multiplication with GS Smoother.
    void Mult(const Vector &x, Vector &y) const override;
+
+   void SetOperator(const Operator &a) override
+   {
+      SparseSmoother::SetOperator(a);
+      // Invalidate any previously computed coloring.
+      num_colors = 0;
+      color_offsets.DeleteAll();
+      color_perm.DeleteAll();
+   }
 };
 
 /// Data type for scaled Jacobi-type smoother of sparse matrix
