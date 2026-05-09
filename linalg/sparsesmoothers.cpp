@@ -95,6 +95,27 @@ void GSSmoother::EnsureColoring() const
    }
 }
 
+void GSSmoother::EnsureDiagIndices() const
+{
+   if (oper == NULL || !oper->Finalized()) { return; }
+   const int n = oper->Height();
+   if (diag_idx.Size() == n) { return; }
+   const int *Ip = oper->HostReadI();
+   const int *Jp = oper->HostReadJ();
+   diag_idx.SetSize(n);
+   for (int i = 0; i < n; i++)
+   {
+      int d = -1;
+      const int begin = Ip[i];
+      const int end = Ip[i+1];
+      for (int j = begin; j < end; j++)
+      {
+         if (Jp[j] == i) { d = j; break; }
+      }
+      diag_idx[i] = d;
+   }
+}
+
 void GSSmoother::GaussSeidelForwardOMP(const Vector &x, Vector &y) const
 {
    const int *Ip = oper->HostReadI();
@@ -104,11 +125,16 @@ void GSSmoother::GaussSeidelForwardOMP(const Vector &x, Vector &y) const
    real_t *yp = y.HostReadWrite();
    const int *off = color_offsets.HostRead();
    const int *perm = color_perm.HostRead();
+   const int *di = diag_idx.HostRead();
    const int nc = num_colors;
 
    // Launch a single parallel region and reuse the workers across all colors;
    // the implicit barrier at the end of each `omp for` guarantees the
    // dependency between colors. This avoids fork/join overhead per color.
+   //
+   // The inner loop uses the cached diagonal index `d = di[i]` to split the
+   // accumulation into two branch-free pieces (j < d and j > d). The compiler
+   // can vectorize each piece independently.
    #pragma omp parallel
    {
       for (int c = 0; c < nc; c++)
@@ -119,26 +145,32 @@ void GSSmoother::GaussSeidelForwardOMP(const Vector &x, Vector &y) const
          for (int p = begin; p < end; p++)
          {
             const int i = perm[p];
+            const int d = di[i];
             const int row_begin = Ip[i];
             const int row_end = Ip[i+1];
             real_t sum = 0.0;
-            int d = -1;
-            for (int j = row_begin; j < row_end; j++)
+            if (d >= 0)
             {
-               const int col = Jp[j];
-               if (col == i) { d = j; }
-               else { sum += Ap[j] * yp[col]; }
+               for (int j = row_begin; j < d; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               for (int j = d + 1; j < row_end; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               if (Ap[d] != 0.0) { yp[i] = (xp[i] - sum) / Ap[d]; }
+               else if (xp[i] == sum) { yp[i] = sum; }
             }
-            if (d >= 0 && Ap[d] != 0.0)
+            else
             {
-               yp[i] = (xp[i] - sum) / Ap[d];
+               // Fallback: no diagonal entry was found. Walk the row scalarly.
+               for (int j = row_begin; j < row_end; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               if (xp[i] == sum) { yp[i] = sum; }
             }
-            else if (xp[i] == sum)
-            {
-               yp[i] = sum;
-            }
-            // Errors in the empty/zero diagonal case are silently ignored in
-            // the parallel path; the serial path handles them via mfem_error().
          }
       }
    }
@@ -153,6 +185,7 @@ void GSSmoother::GaussSeidelBackwardOMP(const Vector &x, Vector &y) const
    real_t *yp = y.HostReadWrite();
    const int *off = color_offsets.HostRead();
    const int *perm = color_perm.HostRead();
+   const int *di = diag_idx.HostRead();
    const int nc = num_colors;
 
    #pragma omp parallel
@@ -165,23 +198,30 @@ void GSSmoother::GaussSeidelBackwardOMP(const Vector &x, Vector &y) const
          for (int p = begin; p < end; p++)
          {
             const int i = perm[p];
+            const int d = di[i];
             const int row_begin = Ip[i];
             const int row_end = Ip[i+1];
             real_t sum = 0.0;
-            int d = -1;
-            for (int j = row_begin; j < row_end; j++)
+            if (d >= 0)
             {
-               const int col = Jp[j];
-               if (col == i) { d = j; }
-               else { sum += Ap[j] * yp[col]; }
+               for (int j = row_begin; j < d; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               for (int j = d + 1; j < row_end; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               if (Ap[d] != 0.0) { yp[i] = (xp[i] - sum) / Ap[d]; }
+               else if (xp[i] == sum) { yp[i] = sum; }
             }
-            if (d >= 0 && Ap[d] != 0.0)
+            else
             {
-               yp[i] = (xp[i] - sum) / Ap[d];
-            }
-            else if (xp[i] == sum)
-            {
-               yp[i] = sum;
+               for (int j = row_begin; j < row_end; j++)
+               {
+                  sum += Ap[j] * yp[Jp[j]];
+               }
+               if (xp[i] == sum) { yp[i] = sum; }
             }
          }
       }
@@ -209,6 +249,7 @@ void GSSmoother::Mult(const Vector &x, Vector &y) const
    if (use_omp)
    {
       EnsureColoring();
+      EnsureDiagIndices();
       if (num_colors > 0)
       {
          for (int i = 0; i < iterations; i++)

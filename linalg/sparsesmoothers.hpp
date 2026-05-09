@@ -51,7 +51,14 @@ protected:
    mutable Array<int> color_offsets;
    mutable Array<int> color_perm;
 
+   // Cached diagonal index per row. diag_idx[i] is the position in the J/A
+   // arrays of the (i, i) entry. Hoisting this out of the inner GS loop lets
+   // the compiler split the row scan into two straight-line accumulators
+   // (j < d and j > d) and avoids a per-non-zero branch.
+   mutable Array<int> diag_idx;
+
    void EnsureColoring() const;
+   void EnsureDiagIndices() const;
    void GaussSeidelForwardOMP(const Vector &x, Vector &y) const;
    void GaussSeidelBackwardOMP(const Vector &x, Vector &y) const;
 
@@ -69,10 +76,11 @@ public:
    void SetOperator(const Operator &a) override
    {
       SparseSmoother::SetOperator(a);
-      // Invalidate any previously computed coloring.
+      // Invalidate any previously computed coloring / diagonal cache.
       num_colors = 0;
       color_offsets.DeleteAll();
       color_perm.DeleteAll();
+      diag_idx.DeleteAll();
    }
 };
 
