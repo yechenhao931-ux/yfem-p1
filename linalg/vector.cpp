@@ -24,9 +24,109 @@
 #include <iostream>
 #include <cmath>
 #include <ctime>
+#include <cstdio>
 
 namespace mfem
 {
+
+namespace
+{
+
+// Build a printf-style format string from the current ostream state. Used by
+// the fast-path Vector::Print() / Vector::Print_HYPRE() implementations to
+// bypass the very slow num_put<> facet dispatch in libstdc++'s
+// ostream::operator<<(double) for the (overwhelmingly common) case where the
+// caller only set the stream's precision and the default "general" floatfield
+// is in effect.
+//
+// Returns -1 when the current stream state requires features that the
+// printf-style fast path cannot reproduce (e.g. user-supplied locale, custom
+// fill character, internal/showpos combinations on negative values, etc.); the
+// caller must then fall back to ostream::operator<<.
+inline int FormatDoubleFastFmt(std::ostream &os, char *fmt, size_t fmt_size)
+{
+   const std::ios_base::fmtflags flags = os.flags();
+   // Reject states the fast path doesn't try to emulate.
+   if (os.width() != 0) { return -1; }
+   if (flags & (std::ios::left | std::ios::internal)) { return -1; }
+   const bool fixed = (flags & std::ios::fixed) != 0;
+   const bool scientific = (flags & std::ios::scientific) != 0;
+   if (fixed && scientific) { return -1; } // hexfloat: not handled here
+   const bool uppercase = (flags & std::ios::uppercase) != 0;
+   const bool showpos = (flags & std::ios::showpos) != 0;
+   const bool showpoint = (flags & std::ios::showpoint) != 0;
+   const int prec = (int)os.precision();
+
+   char conv;
+   if (fixed)           { conv = uppercase ? 'F' : 'f'; }
+   else if (scientific) { conv = uppercase ? 'E' : 'e'; }
+   else                 { conv = uppercase ? 'G' : 'g'; }
+
+   const int n = std::snprintf(fmt, fmt_size, "%%%s%s.*%c",
+                               showpos ? "+" : "",
+                               showpoint ? "#" : "",
+                               conv);
+   return (n > 0 && (size_t)n < fmt_size) ? n : -1;
+}
+
+inline bool WriteDoublesFast(std::ostream &os, const real_t *data, int size,
+                             int width, char sep, char eol)
+{
+   char fmt[16];
+   if (FormatDoubleFastFmt(os, fmt, sizeof(fmt)) < 0) { return false; }
+   const int prec = (int)os.precision();
+
+   // 64 bytes is enough for any %g / %f / %e output up to precision ~30 and
+   // any double magnitude in the representable range.
+   constexpr int CHUNK = 64;
+   constexpr int N_PER_BUF = 256;
+   // Allocate once outside the loop; this avoids realloc churn for big
+   // GridFunctions (e.g. 241k doubles).
+   std::string buffer;
+   buffer.reserve(N_PER_BUF * (CHUNK + 1));
+
+   int written_on_line = 0;
+   for (int i = 0; i < size; ++i)
+   {
+      char tmp[CHUNK];
+      const real_t v = ZeroSubnormal(data[i]);
+      const int len = std::snprintf(tmp, CHUNK, fmt, prec, (double)v);
+      if (len < 0 || len >= CHUNK)
+      {
+         // Defensive: snprintf failure or truncation. Bail out so the caller
+         // can use the safe ostream path.
+         return false;
+      }
+      buffer.append(tmp, len);
+      ++written_on_line;
+      if (i + 1 == size)
+      {
+         buffer.push_back(eol);
+      }
+      else if (written_on_line >= width)
+      {
+         buffer.push_back('\n');
+         written_on_line = 0;
+      }
+      else
+      {
+         buffer.push_back(sep);
+      }
+      // Periodically flush to keep memory bounded for huge vectors.
+      if ((int)buffer.size() >= 1 << 16)
+      {
+         os.write(buffer.data(), buffer.size());
+         buffer.clear();
+      }
+   }
+   if (!buffer.empty())
+   {
+      os.write(buffer.data(), buffer.size());
+   }
+   return true;
+}
+
+} // anonymous namespace
 
 /**
  * Reducer for helping to compute L2-norms. Given two partial results:
@@ -871,6 +971,14 @@ void Vector::Print(std::ostream &os, int width) const
 {
    if (!size) { return; }
    HostRead();
+   // Fast path: bypass ostream::operator<<(double) and format directly with
+   // snprintf when the stream is in its default "general" floatfield state.
+   if (width > 0 && WriteDoublesFast(os, data, size, width, ' ', '\n'))
+   {
+      return;
+   }
+   // Fallback for non-default stream state (custom locale, fixed/scientific,
+   // padding, etc.): use the standard ostream::operator<<.
    for (int i = 0; 1; )
    {
       os << ZeroSubnormal(data[i]);
